@@ -719,8 +719,10 @@ def compare_files(upstream, annotated):
     names = ['Cargo.toml', 'rust-toolchain.toml']
     for d in ('tests', 'benches', 'examples'):
         for root in (upstream, annotated):
-            if os.path.isdir(os.path.join(root, d)):
-                names += [os.path.join(d, f) for f in os.listdir(os.path.join(root, d))]
+            top = os.path.join(root, d)
+            if os.path.isdir(top):  # every file, including those in subdirectories
+                for dirpath, _, files in os.walk(top):
+                    names += [os.path.relpath(os.path.join(dirpath, f), root) for f in files]
     for name in sorted(set(names)):
         up_p, ann_p = os.path.join(upstream, name), os.path.join(annotated, name)
         u = open(up_p).read().split('\n') if os.path.exists(up_p) else None
