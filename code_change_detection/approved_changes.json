@@ -1,0 +1,170 @@
+[
+  {
+    "key": "imports",
+    "status": "changed",
+    "fingerprint": "23afa27460b61edd",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Not a behaviour change: every import names the same item as before. All of it comes from moving the unverifiable impls and `ThiserrorProvide` into src/trusted.rs. `aserror`: `UnwindSafe` was only used by a moved impl, so its import moved to `trusted::aserror`. `provide`: `Request` was only used by the moved trait, so the import shrinks to `Error`, and `pub use crate::trusted::provide::ThiserrorProvide` keeps the old path `crate::provide::ThiserrorProvide` working (private.rs, which builds `__private21`, is unchanged). The `trusted::*` lines are what the moved code needs. Observable, though not a behaviour change: the trait's defining path is now `thiserror::trusted::provide::ThiserrorProvide`. It shows in `core::any::type_name::<dyn ThiserrorProvide>()` (tested; upstream prints `thiserror::provide::ThiserrorProvide`), in symbol names, in compiler notes that point at the trait's definition, and in rustdoc source links. `type_name`'s output is documented as not stable, and the trait is `#[doc(hidden)]` and only exists with `cfg(error_generic_member_access)`. The moved impls have no such path: MIR of their bodies is identical to upstream's. The `provide` lines appear although the configuration says --no-default-features because the script sets RUSTC_BOOTSTRAP=1, so build.rs enables `error_generic_member_access`. The comparison therefore covers the `provide` module too."
+  },
+  {
+    "key": "struct Placeholder",
+    "status": "changed",
+    "fingerprint": "92f51846b531badf",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "`pub struct Placeholder` -> `pub(super) struct Placeholder`, no_std only. Effective visibility is identical: the struct is in the private module `display::placeholder` and nothing re-exports it, so `pub` already reached only `display`, which is what `pub(super)` says. Trait impls do not depend on the type's visibility, so the type-inference purpose of `Placeholder` is unaffected. Why: it lets the struct carry the type invariant `false` (no Placeholder ever exists). With that invariant, Verus proves the `unreachable!()` in its `Display::fmt` unreachable. Verus refuses the invariant on a `pub` struct (\"a struct with a `#[verifier::type_invariant]` cannot have any fields public to the crate\", re-tested), and deleting the proof makes `fmt` fail (re-tested). Alternative if you want zero code changes: mark `mod placeholder` `#[verifier::external]`, as the human-written spec does. That removes this finding, adds one trust marker, and leaves the `unreachable!()` unchecked."
+  },
+  {
+    "key": "imports",
+    "status": "changed",
+    "fingerprint": "a390b76128008aaf",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Same as the --no-default-features `imports` entry (the move into src/trusted.rs), plus the removal of `#[cfg(feature = \"std\")] extern crate std as core;`. Verus rejects that line: restoring it gives \"Verus does not currently support renaming a crate to `core` with `extern crate`\" (re-tested; the human-written spec drops it too). On Rust >= 1.81 it changes nothing: every `core::` path in the crate (`core::error::{Error, Request}`, `core::panic::UnwindSafe`, `core::fmt`) names the same item as the `std::` path it used to resolve to. Upstream needs it only on Rust 1.77-1.80, where build.rs forces `std` because `core::error::Error` does not exist yet. So this crate no longer builds on 1.77-1.80. It could not anyway: with the current Cargo.lock, vstd's dependencies need Rust 1.85 (hashbrown 0.17.2, indexmap 2.14.2). Cargo.toml's `rust-version` is therefore raised to 1.100 (see the `file Cargo.toml` entry)."
+  },
+  {
+    "key": "trust src/lib.rs: #[cfg(not(verus_keep_ghost))] pub use thiserror_impl::*;",
+    "status": "trust marker",
+    "fingerprint": "90a9754346e41c9e",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Normal builds keep the re-export of the `Error` derive macro (verus_keep_ghost is unset there; the expansion comparison shows no import change for it). Only the program Verus checks lacks it. Plain `verus src/lib.rs` runs without Cargo and cannot link the proc-macro crate (ungated: \"unresolved import `thiserror_impl`\", re-tested). A re-export contains no code, so Verus loses nothing to check. Scope note: the derive macro and the code it generates are not verified at all, here or in the human-written spec."
+  },
+  {
+    "key": "trust src/trusted.rs: #[cfg(verus_keep_ghost)] pub(crate) mod std_specs {",
+    "status": "trust marker",
+    "fingerprint": "56d2709fbc0395a6",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "This module holds only Verus declarations about std: `ExError` (declares `core::error::Error` with supertraits Debug + Display and no methods), the opaque types `ExPath`, `ExPathBuf`, `ExPathDisplay`, two uninterpreted spec functions and two `assume_specification`s, each a separate entry below. The cfg is vstd's own pattern for its std_specs. It is safe only because the module has no executable code, so a normal build loses nothing (the expansion comparison finds no added or removed items). Check that it stays that way. `pub(crate)` is new relative to verus/ (Claude's first attempt): display.rs's specifications must name `adapter_path` and `pathbuf_path`. `ExError` is not listed separately because the script's patterns do not match `external_trait_specification`, so it is covered by this entry."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external_body] pub struct ExPath(Path);",
+    "status": "trust marker",
+    "fingerprint": "9849543c34f9d2b4",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Lives in `std_specs`, which only exists when Verus checks the crate, so it adds nothing to the normal build. Declares `std::path::Path` to Verus as an opaque type, needed because `AsDisplay` is implemented for it. `external_body` means Verus assumes nothing about its contents; specs can only compare values for equality. std feature only."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external_body] pub struct ExPathBuf(PathBuf);",
+    "status": "trust marker",
+    "fingerprint": "2734c0ff42b1b09b",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Lives in `std_specs`, which only exists when Verus checks the crate, so it adds nothing to the normal build. Declares `std::path::PathBuf` to Verus as an opaque type, needed because `AsDisplay` is implemented for it. Assumes nothing about its contents. std feature only."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external_body] pub struct ExPathDisplay<'a>(path::Display<'a>);",
+    "status": "trust marker",
+    "fingerprint": "baa85a3d72026cf5",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Lives in `std_specs`, which only exists when Verus checks the crate, so it adds nothing to the normal build. Declares `std::path::Display`, the adapter that `Path::display` returns and the `Target` of `AsDisplay` for Path and PathBuf, as an opaque type. Assumes nothing about its contents. std feature only."
+  },
+  {
+    "key": "trust src/trusted.rs: pub uninterp spec fn adapter_path<'a>(display: &path::Display<'a>) -> &'a Path;",
+    "status": "trust marker",
+    "fingerprint": "b68cb6a5a86d1101",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Lives in `std_specs`, which only exists when Verus checks the crate, so it adds nothing to the normal build. New relative to verus/, taken from the human-written spec. An uninterpreted function meaning 'the path this `path::Display` adapter displays'. On its own it asserts nothing: Verus knows about it only what the `Path::display` specification says. The postconditions of `as_display` for Path and PathBuf are stated with it. Flagged because `--no-cheating` rejects `uninterp`. std feature only."
+  },
+  {
+    "key": "trust src/trusted.rs: pub uninterp spec fn pathbuf_path<'a>(path_buf: &'a PathBuf) -> &'a Path;",
+    "status": "trust marker",
+    "fingerprint": "6b6f3361362ac2d0",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Lives in `std_specs`, which only exists when Verus checks the crate, so it adds nothing to the normal build. New relative to verus/, taken from the human-written spec. An uninterpreted function meaning 'the path this PathBuf dereferences to'. Asserts nothing on its own: Verus knows only what the `Deref` specification says. Used in the postcondition of `as_display` for PathBuf. std feature only."
+  },
+  {
+    "key": "trust src/trusted.rs: pub assume_specification<'a>[ Path::display ](path: &'a Path) -> (display: path::Display<'a>)",
+    "status": "trust marker",
+    "fingerprint": "5c6db525821ea3e7",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Lives in `std_specs`, which only exists when Verus checks the crate, so it adds nothing to the normal build. A trusted contract for std's `Path::display`: no precondition, returns normally, and `adapter_path(&display) == path`. In verus/ it had no postcondition; the postcondition is the human-written spec's. Check against std 1.100 (library/std/src/path.rs:3306): `Display { inner: self.inner.display() }`, which only wraps the reference, so it returns normally and displays exactly `path`. Removing the `ensures` makes both `as_display` for Path and for PathBuf fail (re-tested). std feature only."
+  },
+  {
+    "key": "trust src/trusted.rs: pub assume_specification<'a>[ <PathBuf as core::ops::Deref>::deref ](path_buf: &'a PathBuf) -> (path: &'a Path)",
+    "status": "trust marker",
+    "fingerprint": "e144bff7877cfd56",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Lives in `std_specs`, which only exists when Verus checks the crate, so it adds nothing to the normal build. New relative to verus/, taken from the human-written spec without its unused `when_used_as_spec`. A trusted contract for `PathBuf`'s Deref, through which `PathBuf::as_display`'s `self.display()` reaches `Path::display` (PathBuf has no `display` method of its own). No precondition, returns normally, and `path == pathbuf_path(path_buf)`, i.e. the result depends only on the PathBuf. Check against std 1.100 (path.rs:2096): `Path::new(&self.inner)`, a pure reborrow. Removing the `ensures` makes `as_display` for PathBuf fail (re-tested). std feature only."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external] impl<'a> AsDynError<'a> for dyn Error + Send + 'a {",
+    "status": "trust marker",
+    "fingerprint": "17f38ad8a2a1b91c",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Moved unchanged from upstream's src/aserror.rs into verus_fixed/src/trusted.rs; the report's 'Moved, otherwise unchanged' table confirms the tokens are identical. `#[verifier::external]`: Verus does not check it and the impl has no contract. Needed because Verus rejects the type: removing the attribute gives \"Verus does not currently support dyn with more than one trait\" (re-tested). Body is `self`, the same as the verified impl for `dyn Error + 'a`, which has contract `error == self`. The human-written spec also leaves it external."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external] impl<'a> AsDynError<'a> for dyn Error + Send + Sync + 'a {",
+    "status": "trust marker",
+    "fingerprint": "932e812d7f87bf11",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Moved unchanged from upstream's src/aserror.rs into verus_fixed/src/trusted.rs; the report's 'Moved, otherwise unchanged' table confirms the tokens are identical. `#[verifier::external]`: Verus does not check it and the impl has no contract. Needed because Verus rejects the type: removing the attribute gives \"Verus does not currently support dyn with more than one trait\" (re-tested). Body is `self`, as in the verified `dyn Error` impl. Also external in the human-written spec."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external] impl<'a> AsDynError<'a> for dyn Error + Send + Sync + UnwindSafe + 'a {",
+    "status": "trust marker",
+    "fingerprint": "7076b8fee12f0e6f",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Moved unchanged from upstream's src/aserror.rs into verus_fixed/src/trusted.rs; the report's 'Moved, otherwise unchanged' table confirms the tokens are identical. `#[verifier::external]`: Verus does not check it and the impl has no contract. Needed because Verus rejects the type: removing the attribute gives \"Verus does not currently support dyn with more than one trait\" (re-tested). Body is `self`, as in the verified `dyn Error` impl. Also external in the human-written spec."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external] impl Sealed for dyn Error + Send + '_ {}",
+    "status": "trust marker",
+    "fingerprint": "360571fcfa16c5fc",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Moved unchanged from upstream's src/aserror.rs into verus_fixed/src/trusted.rs; the report's 'Moved, otherwise unchanged' table confirms the tokens are identical. An empty marker impl: no code and nothing to verify. External only because Verus rejects the type (\"dyn with more than one trait\", re-tested by removing the attribute). Also external in the human-written spec."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external] impl Sealed for dyn Error + Send + Sync + '_ {}",
+    "status": "trust marker",
+    "fingerprint": "49f8a4b5dd8be461",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Moved unchanged from upstream's src/aserror.rs into verus_fixed/src/trusted.rs; the report's 'Moved, otherwise unchanged' table confirms the tokens are identical. An empty marker impl: no code. External only because Verus rejects multi-trait `dyn` types. Also external in the human-written spec."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external] impl Sealed for dyn Error + Send + Sync + UnwindSafe + '_ {}",
+    "status": "trust marker",
+    "fingerprint": "306919edbc98128c",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Moved unchanged from upstream's src/aserror.rs into verus_fixed/src/trusted.rs; the report's 'Moved, otherwise unchanged' table confirms the tokens are identical. An empty marker impl: no code. External only because Verus rejects multi-trait `dyn` types. Also external in the human-written spec."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external] pub trait ThiserrorProvide: Sealed {",
+    "status": "trust marker",
+    "fingerprint": "b540b6bf097aefa9",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Moved unchanged from upstream's src/provide.rs (confirmed token-identical by the 'Moved' table); provide.rs re-exports it. Only compiled with `cfg(error_generic_member_access)` (nightly `Error::provide`). Unverified, no contract. Its signature uses `core::error::Request`. Without `external`, Verus reports \"`core::error::Request` is not supported\". Declaring `Request` with `external_type_specification` fails with \"trait core::error::Erased not declared to Verus\", and `Erased` is private to core, so it cannot be declared (both re-tested). The human-written spec reaches the same conclusion."
+  },
+  {
+    "key": "trust src/trusted.rs: #[verifier::external] impl<T> ThiserrorProvide for T",
+    "status": "trust marker",
+    "fingerprint": "b80b8b5d5136f803",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Moved unchanged from upstream's src/provide.rs. The blanket impl's body is `self.provide(request)`, a direct forward to `Error::provide`. Unverified for the same reason as the trait (`core::error::Request` cannot be declared to Verus), only compiled with `cfg(error_generic_member_access)`. Also external in the human-written spec."
+  },
+  {
+    "key": "file Cargo.toml",
+    "status": "changed",
+    "fingerprint": "c3a8f6fe2ba03408",
+    "reviewer": "Shawn",
+    "note": "",
+    "agent_note": "Four additions, plus one changed upstream setting, `rust-version`. Each was re-tested by removing it. (1) `vstd` dependency, pinned to the Verus release's version, with no default features so the crate stays no_std. It provides the `verus!` macro, which in a normal build erases specs and proofs. Review point: normal builds now compile vstd and Verus's proc-macro crates as a build dependency, although no vstd code ends up in thiserror's compiled output (the expansion comparison finds no added items). (2) `std = [\"vstd/alloc\"]`: without it, `cargo verus verify` with std fails with \"the trait bound ... Box<..>: Debug/Display is not satisfied\". Std's `impl Error for Box<E>` needs vstd's specs of `Box`. (3) `[package.metadata.verus] verify = true`: without it, `cargo verus verify` compiles thiserror but silently verifies nothing. (4) `[lints.rust] unexpected_cfgs` check-cfg for `verus_keep_ghost`: without it, a normal `cargo check` warns twice about an unexpected cfg. With it, the build has no warnings. (5) `rust-version = \"1.77\"` -> `\"1.100\"`. 1.77 had become false: the crate cannot build below 1.81 without `extern crate std as core` (see the --all-features `imports` entry), and with the current Cargo.lock, vstd's proc macro `verus_state_machines_macros` pulls in hashbrown 0.17.2 and indexmap 2.14.2, which require 1.85. 1.100 is the toolchain Verus 0.2026.11.22 uses, the only one on which verification and the tests were run (after this change: `cargo verus verify` 6 verified; `cargo test --workspace` 64 passed, 3 ignored, as before). It is stricter than the minimum. Cargo now refuses 1.93.1 and 1.95.0 (\"requires rustc 1.100\"), although the crate compiles on both with `--ignore-rust-version` (tested); 1.85-1.92 is untested. No effect on compiled code or dependency resolution: edition 2021 uses resolver 2, which does not consider `rust-version`. `impl/Cargo.toml` keeps 1.77, which stays accurate for that crate: it is unchanged from upstream and does not use vstd."
+  }
+]
