@@ -1,0 +1,55 @@
+Specification diff (spec_diff.py): requires/ensures clauses and the spec functions they use. Line numbers are those of the source files;
+each hunk header ends with the signature of its function.
+
+--- verus/src/display.rs
++++ verus_fixed/src/display.rs
+@@ -0,0 +8,4 @@ pub open spec fn path_display_matches<'a>(path: &'a Path, display: path::Display<'a>) -> bool {
++#[cfg(feature = "std")]
++pub open spec fn path_display_matches<'a>(path: &'a Path, display: path::Display<'a>) -> bool {
++    crate::trusted::std_specs::adapter_path(&display) == path
++}
+@@ -0,0 +15,4 @@ pub open spec fn pathbuf_display_matches<'a>(path_buf: &'a PathBuf, display: path::Display<'a>) -> bool {
++#[cfg(feature = "std")]
++pub open spec fn pathbuf_display_matches<'a>(path_buf: &'a PathBuf, display: path::Display<'a>) -> bool {
++    path_display_matches(crate::trusted::std_specs::pathbuf_path(path_buf), display)
++}
+@@ -0,0 +49,2 @@ fn as_display(&'a self) -> (target: Self::Target)
++        ensures
++            path_display_matches(self, target),
+@@ -0,0 +62,2 @@ fn as_display(&'a self) -> (target: Self::Target)
++        ensures
++            pathbuf_display_matches(self, target),
+--- verus/src/trusted.rs
++++ verus_fixed/src/trusted.rs
+@@ -0,0 +45,2 @@ pub uninterp spec fn adapter_path<'a>(display: &path::Display<'a>) -> &'a Path;
++    #[cfg(feature = "std")]
++    pub uninterp spec fn adapter_path<'a>(display: &path::Display<'a>) -> &'a Path;
+@@ -0,0 +50,2 @@ pub uninterp spec fn pathbuf_path<'a>(path_buf: &'a PathBuf) -> &'a Path;
++    #[cfg(feature = "std")]
++    pub uninterp spec fn pathbuf_path<'a>(path_buf: &'a PathBuf) -> &'a Path;
+@@ -0,0 +59,2 @@ pub assume_specification<'a>[ Path::display ](path: &'a Path) -> (display: path::Display<'a>)
++        ensures
++            adapter_path(&display) == path,
+@@ -0,0 +69,2 @@ pub assume_specification<'a>[ <PathBuf as core::ops::Deref>::deref ](path_buf: &'a PathBuf) -> (path: &'a Path)
++        ensures
++            path == pathbuf_path(path_buf),
+--- verus/src/var.rs
++++ verus_fixed/src/var.rs
+@@ -0,0 +10,14 @@ pub open spec fn pointer_fmt_effect<'f, T: Pointer + ?Sized>(
++#[verifier::prophetic]
++pub open spec fn pointer_fmt_effect<'f, T: Pointer + ?Sized>(
++    input: &T,
++    before: &fmt::Formatter<'f>,
++    after: &fmt::Formatter<'f>,
++    result: fmt::Result,
++) -> bool {
++    exists|formatter: &mut fmt::Formatter<'f>|
++        {
++            &&& *formatter == *before
++            &&& *final(formatter) == *after
++            &&& #[trigger] vstd::prelude::call_ensures(<T as Pointer>::fmt, (input, formatter), result)
++        }
++}
+@@ -0,0 +29,2 @@ fn fmt(&self, formatter: &mut fmt::Formatter) -> (result: fmt::Result)
++        ensures
++            pointer_fmt_effect(self.0, &*vstd::prelude::old(formatter), &*final(formatter), result),

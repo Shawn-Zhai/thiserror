@@ -1,0 +1,94 @@
+{
+  "summary": "Amended against the developer's specification (`verus_human_writtent_spec/`). Every change adds to the specification: no clause is removed or weakened, and no executable code changes.\n\n- **gap**: postconditions where verus/ had none: `as_display` for `Path` and `PathBuf` (the reference's clauses and definitions), and `Pointer::fmt` for `Var` (`Var` formats exactly as the wrapped reference).\n- **trust**: the std model those `Path`/`PathBuf` postconditions need, taken from the reference: two uninterpreted functions, an `ensures` on `Path::display`'s assumption, and a new assumption for `PathBuf`'s `Deref`. Each was checked against std 1.100's source.\n- **reference-defect**: `pointer_fmt_effect` is defined (via `call_ensures`) where the reference leaves it uninterpreted and proves `Var::fmt` with `assume(false)`.\n\nEvidence: verus_fixed verifies in every configuration (6 functions each). `no_std` also passes `--no-cheating`. In `std`, `--no-cheating` rejects only the four trusted std declarations. Mutation tests confirm each new postcondition depends on what it should. compare_specs.py finds every compared contract equivalent to the reference. `Path`/`PathBuf` need one modeling step (identifying the reference's uninterpreted functions with this crate's). `Var::fmt` cannot be compared, since the reference's predicate is uninterpreted.",
+  "items": [
+    {
+      "key": "display :: fn path_display_matches",
+      "value": [
+        "gap"
+      ],
+      "clauses": {},
+      "agent_note": "Defines the postcondition added to `as_display` for Path. Same definition as the reference's, `adapter_path(&display) == path`, with `adapter_path` the trusted function in `trusted::std_specs`."
+    },
+    {
+      "key": "display :: fn pathbuf_display_matches",
+      "value": [
+        "gap"
+      ],
+      "clauses": {},
+      "agent_note": "Defines the postcondition added to `as_display` for PathBuf. Same definition as the reference's: `path_display_matches(pathbuf_path(path_buf), display)`."
+    },
+    {
+      "key": "display :: impl AsDisplay for Path :: fn as_display",
+      "value": [
+        "gap"
+      ],
+      "clauses": {},
+      "agent_note": "verus/ had no postcondition. The added `ensures path_display_matches(self, target)` is the reference's: the returned adapter displays `self`. Verified (std: 6 verified, 0 errors), relative to the trusted spec of `Path::display`; removing that spec's `ensures` makes this function fail. compare_specs.py reports it UNPROVED both ways only because each side has its own uninterpreted `adapter_path`; with the reference's identified with this crate's (`@interpret`, tried in a scratch run, not in spec_proofs.rs), it is proved in both directions."
+    },
+    {
+      "key": "display :: impl AsDisplay for PathBuf :: fn as_display",
+      "value": [
+        "gap"
+      ],
+      "clauses": {},
+      "agent_note": "verus/ had no postcondition. The added `ensures pathbuf_display_matches(self, target)` is the reference's: the returned adapter displays the path that `self` dereferences to. Verified (std), relative to the trusted specs of `Path::display` and `PathBuf`'s `Deref`; removing either `ensures` makes this function fail. Spec comparison: as for `Path` (UNPROVED only for the separate uninterpreted functions; proved both ways once they are identified)."
+    },
+    {
+      "key": "trusted :: mod std_specs",
+      "value": [
+        "trust",
+        "doc"
+      ],
+      "clauses": {},
+      "agent_note": "No specification change of its own. `mod` became `pub(crate) mod`, so that display.rs's spec functions can name `adapter_path` and `pathbuf_path`, and the module comment now also mentions the std functions' specifications. The module exists only when Verus checks the crate (`cfg(verus_keep_ghost)`), so normal builds are unaffected (detect_changes.py: no executable-code change)."
+    },
+    {
+      "key": "trusted::std_specs :: fn adapter_path",
+      "value": [
+        "trust"
+      ],
+      "clauses": {},
+      "agent_note": "From the reference. An uninterpreted function: 'the path a `path::Display` adapter displays'. It asserts nothing on its own; only the spec of `Path::display` constrains it. Rejected by `--no-cheating` (std only), like any `uninterp`."
+    },
+    {
+      "key": "trusted::std_specs :: fn pathbuf_path",
+      "value": [
+        "trust"
+      ],
+      "clauses": {},
+      "agent_note": "From the reference. An uninterpreted function: 'the path a `PathBuf` dereferences to'. It asserts nothing on its own; only the spec of `PathBuf`'s `Deref` constrains it. std only."
+    },
+    {
+      "key": "trusted::std_specs :: assume_specification [Path :: display]",
+      "value": [
+        "trust"
+      ],
+      "clauses": {},
+      "agent_note": "verus/ assumed only that `Path::display` returns. Added `ensures adapter_path(&display) == path`, the reference's assumption: the adapter displays `path` itself. Trusted, not verified; checked against std 1.100 (library/std/src/path.rs:3306: `Display { inner: self.inner.display() }`, which only wraps the reference)."
+    },
+    {
+      "key": "trusted::std_specs :: assume_specification [< PathBuf as core :: ops :: Deref > :: deref]",
+      "value": [
+        "trust"
+      ],
+      "clauses": {},
+      "agent_note": "New, from the reference (without its `when_used_as_spec(pathbuf_path)`, which no spec uses): `PathBuf`'s `Deref`, through which `PathBuf::as_display` reaches `Path::display`, returns `pathbuf_path(path_buf)`. Trusted, not verified; checked against std 1.100 (path.rs:2096: `Path::new(&self.inner)`, a reborrow)."
+    },
+    {
+      "key": "var :: fn pointer_fmt_effect",
+      "value": [
+        "reference-defect"
+      ],
+      "clauses": {},
+      "agent_note": "The reference declares `pointer_fmt_effect` `uninterp`, with no axiom linking it to `T::fmt`, and proves `Var::fmt` with `assume(false)`: the proof is vacuous and fails `--no-cheating`. Here it is defined, with the reference's name and parameters: some mutable reference starting at `before` and ending at `after` (the reborrow passed to the call) makes `call_ensures(<T as Pointer>::fmt, ..)` hold. `#[verifier::prophetic]` because it mentions `final(..)`. vstd specifies `Pointer::fmt` with no postcondition, so `call_ensures` is the only way to relate the two calls."
+    },
+    {
+      "key": "var :: impl Pointer for Var :: fn fmt",
+      "value": [
+        "gap"
+      ],
+      "clauses": {},
+      "agent_note": "verus/ had no postcondition. The added clause is the reference's, `pointer_fmt_effect(self.0, old(formatter), final(formatter), result)`: `Var` formats exactly as `T`'s `Pointer::fmt` on the wrapped reference (same result, same effect on the formatter). Proved with nothing assumed (passes `--no-cheating`). Bodies that skip the call, discard its result or call it twice fail verification (mutation tests). Not compared by compare_specs.py: the reference's `pointer_fmt_effect` is uninterpreted, so its clause has no fixed meaning."
+    }
+  ]
+}
