@@ -19,12 +19,14 @@ Usage:  python3 compare_specs.py VERUS_FIXED HUMAN_SPEC [--proofs FILE] [--repor
   --proofs and --report default to spec_proofs.rs and spec_comparison.md next to this script.
 
 Which contracts are compared. In both specs, a contract is the `requires`/`ensures` of an exec
-function inside `verus!`: a free function, an inherent method, or a trait method. A trait
-method's contract is the trait declaration's clauses (for traits the crate defines) plus the
-impl's. Functions that `macro_rules!` macros generate are found by expanding each invocation, and
-only items whose `cfg` holds are used (--features; the host's pointer width; `verus_keep_ghost`).
-Functions are matched by self type, trait and name; free functions by name. A function of the
-verified crate that is outside `verus!` (or in a `#[verifier::external]` module) is trusted.
+function inside `verus!` (invoked by name or by a path such as `vstd::prelude::verus!`): a free
+function, an inherent method, or a trait method. A trait method's contract is the trait
+declaration's clauses (for traits the crate defines) plus the impl's. Functions that
+`macro_rules!` macros generate are found by expanding each invocation, and only items whose `cfg`
+holds are used (--features; the host's pointer width; `verus_keep_ghost`); the file of a module
+declared only under a `cfg` that does not hold is not read. Functions are matched by self type,
+trait and name; free functions by name. A function that is outside `verus!`, or marked
+`#[verifier::external]` (itself, its impl, or a module containing it), is trusted.
 
 Conventions applied to the gold spec (each one is listed in the report):
   * gold definitions (spec fns, gold-only structs, ...) are copied into a module `gold_defs`, and
@@ -213,9 +215,22 @@ class Item:
         self.__dict__.update(kw)
 
 
+def macro_name_at(toks, i, hi):
+    """If toks[i:hi] starts a macro invocation `name!(..)`, `name![..]` or `name!{..}`, where the
+    name may be a path (`vstd::prelude::verus!`, `crate::m!`, `::m!`), the index of the name's
+    last segment, the macro's name; otherwise None."""
+    j = i + 1 if i < hi and toks[i].t == '::' else i
+    while j + 2 < hi and IDENT_RE.match(toks[j].t) and toks[j + 1].t == '::':
+        j += 2
+    if j + 2 < hi and IDENT_RE.match(toks[j].t) and toks[j + 1].t == '!' and toks[j + 2].t in OPEN:
+        return j
+    return None
+
+
 def parse_items(src, toks, lo, hi):
     """Items in toks[lo:hi]: kind, token span, modifiers, body span and (for impls and traits)
-    members. A macro invocation `name!(..)` is an item of kind `macro_call`."""
+    members. A macro invocation `name!(..)` or `path::to::name!(..)` is an item of kind `macro_call`,
+    whose `kw` is the macro's name."""
     items, i = [], lo
     while i < hi:
         start = i
@@ -248,11 +263,12 @@ def parse_items(src, toks, lo, hi):
         kind = toks[i].t
         if kind == 'broadcast':
             kind = 'broadcast_' + toks[i + 1].t
-        if kind not in ITEM_KINDS and IDENT_RE.match(kind) and toks[i + 1].t == '!' and toks[i + 2].t in OPEN:
-            end = match_close(toks, i + 2)
+        name_at = macro_name_at(toks, i, hi) if kind not in ITEM_KINDS else None
+        if name_at is not None:
+            end = match_close(toks, name_at + 2)
             if end + 1 < hi and toks[end + 1].t == ';':
                 end += 1
-            items.append(Item(kind='macro_call', start=start, kw=kw, vis=vis, mods=mods, body=None,
+            items.append(Item(kind='macro_call', start=start, kw=name_at, vis=vis, mods=mods, body=None,
                               members=[], end=end))
             i = end + 1
             continue
@@ -329,6 +345,8 @@ def vis_of(toks, i):
 
 # items that specify something outside the crate (std, ...): they are neither compared nor copied
 EXTERNAL_SPEC = re.compile(r'verifier\s*::\s*external_(?:trait|type|fn)_specification')
+# `#[verifier::external]`: Verus ignores the item (a module, impl or function), so it is trusted
+EXTERNAL_ATTR = re.compile(r'verifier\s*::\s*external\s*[\],)]')
 
 
 def attr_spans(toks, a, b):
@@ -633,6 +651,7 @@ class Source:
         self.uninterp, self.axioms, self.axiom_covered = set(), [], set()
         self.external_mods, self.warnings, self.macros = set(), [], {}
         self.mod_vis, self.item_vis = {}, {}      # module path -> visibility; (module path, name) -> visibility
+        self.mod_decls = collections.defaultdict(set)  # module path -> whether the cfg of each `mod` declaration holds
         self.external_specs = []                  # external specifications (neither compared nor copied)
         files = crate_files(root)
         docs = []
@@ -656,7 +675,15 @@ class Source:
                         if blank[x] != '\n':
                             blank[x] = ' '
             docs.append(Doc(rel, ''.join(blank), mp))
-        for d in docs:
+        for d in docs:  # (parents first, so a module's declarations are known before its file)
+            # A module declared only under a `cfg` that does not hold (`#[cfg(..)] mod m;`), or
+            # inside such a module, is not part of the crate: its file is not read. A file whose
+            # module is never seen declared (e.g. declared by a macro of another crate) is read.
+            off = next((d.mp[:k] for k in range(1, len(d.mp) + 1) if self.mod_decls.get(d.mp[:k]) == {False}), None)
+            if off is not None:
+                self.warnings.append(f'{d.label}: not read: module `{"::".join(off)}` is declared only '
+                                     f'under a `cfg` that does not hold')
+                continue
             ext = any(d.mp[:len(e)] == e for e in self.external_mods)
             self.walk(d, 0, len(d.toks), d.mp, ext)
         # which viewed types are placeholders: their view uses an uninterpreted function no axiom covers
@@ -679,9 +706,10 @@ class Source:
             if t == ';':
                 i += 1
                 continue
-            if t == 'verus' and i + 2 < hi and toks[i + 1].t == '!' and toks[i + 2].t == '{':
-                c = match_close(toks, i + 2)
-                self.collect(doc, i + 3, c, mp, ext, depth)
+            name_at = macro_name_at(toks, i, hi)  # `verus! {..}`, or a path to it: `vstd::prelude::verus! {..}`
+            if name_at is not None and toks[name_at].t == 'verus' and toks[name_at + 2].t == '{':
+                c = match_close(toks, name_at + 2)
+                self.collect(doc, name_at + 3, c, mp, ext, depth)
                 i = c + 1
                 continue
             j = i
@@ -691,19 +719,22 @@ class Source:
                     j = match_close(toks, j) + 1
             kw = toks[j].t
             ok = self.cfg_ok(doc, a0, i)
+            if kw == 'mod':
+                self.mod_decls[mp + (toks[j + 1].t,)].add(ok)
             if kw == 'mod' and ok:
                 self.mod_vis[mp + (toks[j + 1].t,)] = vis_of(toks, i)
             if kw == 'mod' and toks[j + 2].t == '{':
                 c = match_close(toks, j + 2)
                 if ok:
                     self.mod_items[mp].add(toks[j + 1].t)
-                    self.walk(doc, j + 3, c, mp + (toks[j + 1].t,), ext, depth)
+                    mod_ext = ext or bool(EXTERNAL_ATTR.search(doc.text[toks[a0].s:toks[i].s]))
+                    self.walk(doc, j + 3, c, mp + (toks[j + 1].t,), mod_ext, depth)
                 i = c + 1
                 continue
             if kw == 'mod':
                 if ok:
                     self.mod_items[mp].add(toks[j + 1].t)
-                    if re.search(r'verifier\s*::\s*external\s*[\],)]', doc.text[toks[a0].s:toks[i].s]):
+                    if EXTERNAL_ATTR.search(doc.text[toks[a0].s:toks[i].s]):
                         self.external_mods.add(mp + (toks[j + 1].t,))
                 i = j + 3
                 continue
@@ -718,10 +749,10 @@ class Source:
             if kw == 'macro_rules':
                 i = match_close(toks, j + 3) + 1
                 continue
-            if IDENT_RE.match(kw) and toks[j + 1].t == '!' and toks[j + 2].t in OPEN:
-                c = match_close(toks, j + 2)
+            if name_at is not None:  # a macro invocation (it has no visibility, so here j == i)
+                c = match_close(toks, name_at + 2)
                 if ok:
-                    self.expand(doc, j, c, mp, ext, False, depth)
+                    self.expand(doc, name_at, c, mp, ext, False, depth)
                 i = c + 1
                 continue
             # any other item outside `verus!` is not verified
@@ -789,8 +820,14 @@ class Source:
 
     def item(self, doc, it, mp, ext, depth):
         toks = doc.toks
-        if not self.cfg_ok(doc, it.start, it.kw):
+        ok = self.cfg_ok(doc, it.start, it.kw)
+        if it.kind == 'mod':
+            self.mod_decls[mp + (toks[it.kw + 1].t,)].add(ok)
+        if not ok:
             return
+        # `#[verifier::external]` inside `verus!` (on a module, impl or function): trusted, as
+        # if it were outside `verus!`
+        ext = ext or bool(EXTERNAL_ATTR.search(doc.text[toks[it.start].s:toks[it.kw].s]))
         kind = it.kind
         if kind == 'macro_call':
             close = match_close(toks, it.kw + 2)
@@ -868,7 +905,8 @@ class Source:
             where = impl_where(doc.text, toks, it)
             for m in it.members:
                 if m.kind == 'fn' and not set(m.mods) & SPEC_MODS and self.cfg_ok(doc, m.start, m.kw):
-                    self.add_fn(doc, m, mp, ext, self_ty, trait, gen, where)
+                    m_ext = ext or bool(EXTERNAL_ATTR.search(doc.text[toks[m.start].s:toks[m.kw].s]))
+                    self.add_fn(doc, m, mp, m_ext, self_ty, trait, gen, where)
             return
         if kind in ('const', 'static', 'type', 'broadcast_group'):
             self.defs.append(Item(doc=doc, it=it, mp=mp, kind=kind))
@@ -1138,8 +1176,11 @@ def rewrite(ts, cx, renames=None, locals_=()):
         elif t == 'Self':
             if nxt == '::' and k + 2 < len(ts) and cx.self_ty:
                 x = ts[k + 2]
-                tp = next((cx.verified.trait_path(tr) for tr in cx.self_traits
+                tr = next((tr for tr in cx.self_traits
                            if tr in cx.verified.traits and x in cx.verified.traits[tr].assoc), None)
+                tp = cx.verified.trait_path(tr) if tr else None
+                if tp and tr == getattr(cx, 'impl_trait', None):
+                    tp += getattr(cx, 'trait_args', '')
                 out += retok(f'<{cx.self_ty} as {tp}>') if tp else retok(f'<{cx.self_ty}>')
             else:
                 out += retok(cx.self_ty) if cx.self_ty else ['Self']
@@ -1308,7 +1349,9 @@ def rewrite_def_text(d, cx, gold):
 
 def safe_name(key):
     s, tr, f = key
-    return '__'.join(x for x in (s.replace('&mut ', 'refmut_').replace('&', 'ref_'), tr, f) if x)
+    s = s.replace('&mut ', 'refmut_').replace('&', 'ref_')
+    s = re.sub(r'\W', '_', re.sub(r'\s+', '', s))  # an identifier: `& T` -> `ref_T`, `[T]` -> `_T_`
+    return '__'.join(x for x in (s, tr, f) if x)
 
 
 def mentions_capacity(clauses):
@@ -1340,10 +1383,45 @@ def hint_lines(proofs, name, pos):
     return h.get(('*', pos), []) + own
 
 
+def name_elided(ty, new_lt):
+    """The type `ty` with its elided reference lifetimes made explicit: `&T` -> `&'x T` and
+    `'_` -> `'x`, each `'x` from `new_lt()`."""
+    ts = [x for t in retok(ty) for x in (['&', '&'] if t == '&&' else [t])]
+    out = []
+    for k, t in enumerate(ts):
+        if t == "'_":
+            out.append(new_lt())
+            continue
+        out.append(t)
+        if t == '&' and not (k + 1 < len(ts) and ts[k + 1].startswith("'")):
+            out.append(new_lt())
+    return join(out)
+
+
+def generic_args(path):
+    """The generic arguments at the end of a path, `AsDisplay<'a>` -> `<'a>`, or ''."""
+    ts = retok(path or '')
+    depth = 0
+    for k in range(len(ts) - 1, -1, -1):
+        depth += (ts[k] == '>') - (ts[k] == '<')
+        if depth == 0:
+            return join(ts[k:]) if ts[-1] == '>' and k < len(ts) - 1 else ''
+    return ''
+
+
 def emit_fn(gen, name, generics, recv, self_ty, params, ret, where, requires, ensures, body,
             attrs='', axioms=(), recv_lt=''):
+    if recv in ('&', '&mut') and not recv_lt and ret:
+        # In the method, elided lifetimes of the result are the receiver's (`&self`); the receiver
+        # is now a parameter `slf`, so that lifetime must be named.
+        named = name_elided(ret[1], lambda: "'__slf")
+        if named != join(retok(ret[1])):
+            recv_lt, ret = "'__slf", (ret[0], named)
+            generics = "'__slf" + (', ' + generics if generics else '')
     lt = recv_lt + ' ' if recv_lt else ''
-    recv_param = {'&': f'slf: &{lt}{self_ty}', '&mut': f'slf: &{lt}mut {self_ty}', 'self': f'slf: {self_ty}',
+    # behind a reference, a trait object type needs parentheses: `&(dyn A + 'a)`, not `&dyn A + 'a`
+    ref_ty = f'({self_ty})' if self_ty and re.match(r'\s*(dyn|impl)\b', self_ty) else self_ty
+    recv_param = {'&': f'slf: &{lt}{ref_ty}', '&mut': f'slf: &{lt}mut {ref_ty}', 'self': f'slf: {self_ty}',
                   None: None}[recv]
     ps = ', '.join([p for p in [recv_param] if p] + [f'{n}: {t}' for n, t in params])
     rt = f' -> ({ret[0]}: {ret[1]})' if ret and ret[0] else (f' -> {ret[1]}' if ret else '')
@@ -1379,7 +1457,7 @@ def side_sig(rec, cx):
     ty = lambda s: join(rewrite(retok(s), cx)) if s else s
     params = [(n, ty(t)) for n, t in rec.sig.params]
     ret = (rec.sig.ret_name or 'ret', ty(rec.sig.ret_type)) if rec.sig.ret_type else None
-    generics = ', '.join(x for x in (rec.gen, rec.sig.generics) if x)
+    generics = ', '.join(x for x in (', '.join(getattr(cx, 'impl_lts', ())), rec.gen, rec.sig.generics) if x)
     where = ', '.join(x for x in (getattr(rec, 'impl_where', ''), rec.sig.where) if x)
     return generics, params, ret, ty(where)
 
@@ -1405,20 +1483,29 @@ def at(cx, mp):
 
 def make_ctx(side, rec, src, verified, gold, inv_type):
     gold_names = gold.copied if side == 'gold' else set()
-    self_ty = join(rewrite(retok(rec.self_ty), Ctx(side=side, mp=rec.mp, src=src, verified=verified,
-                                                   gold_names=gold_names, self_ty=None, self_traits=())))\
-        if rec.self_ty else None
+    head = Ctx(side=side, mp=rec.mp, src=src, verified=verified, gold_names=gold_names, self_ty=None,
+               self_traits=())
+    # Elided lifetimes in an impl header (`impl Tr for &T`, `dyn Tr + '_`) are lifetime parameters of
+    # the impl: named here, they become generics of the generated functions.
+    impl_lts = []
+    fresh = lambda: impl_lts.append(f"'__impl{len(impl_lts)}") or impl_lts[-1]
+    self_ty = join(rewrite(retok(name_elided(rec.self_ty, fresh)), head)) if rec.self_ty else None
+    # the impl's trait arguments (`AsDisplay<'a>`), for `Self::X` -> `<T as AsDisplay<'a>>::X`
+    trait_args = join(rewrite(retok(generic_args(name_elided(rec.trait, fresh))), head)) \
+        if rec.self_ty and rec.trait else ''
     traits = [core_type(rec.trait)[1]] if rec.trait else []
     # supertraits of the impl's trait (and the traits implemented for the type) declare `Self::X`
     for tr, t in verified.traits.items():
         if tr not in traits:
             traits.append(tr)
     return Ctx(side=side, mp=rec.mp, src=src, verified=verified, gold=gold, gold_names=gold_names,
-               self_ty=self_ty, self_traits=traits, inv_type=inv_type)
+               self_ty=self_ty, self_traits=traits, inv_type=inv_type, impl_lts=impl_lts,
+               impl_trait=traits[0] if rec.trait else None, trait_args=trait_args)
 
 
-def generate(gold, verified, proofs, invariant, excluded):
-    """The generated module (obligations and gold definitions) and one result per gold contract."""
+def generate(gold, verified, proofs, invariant, excluded, no_pre=frozenset()):
+    """The generated module (obligations and gold definitions) and one result per gold contract.
+    `no_pre`: wrappers that do not bind `pre` (the receiver's type is unsized, e.g. `Path`)."""
     inv_type = None
     if invariant:
         inv_item = next((d for d in gold.defs if d.kind == 'fn' and d.doc.toks[d.it.kw + 1].t == invariant), None)
@@ -1522,7 +1609,7 @@ def generate(gold, verified, proofs, invariant, excluded):
             call = proofs['calls'].get(name) or proofs['calls'].get(name.replace('__nocap', '')) \
                 or call_expr(vrec, gcx, args)
             body = []
-            if grec.sig.receiver and not maybe_unsized(gcx.self_ty, gen_txt, gwhere):
+            if grec.sig.receiver and not maybe_unsized(gcx.self_ty, gen_txt, gwhere) and name not in no_pre:
                 body.append('let ghost pre = ' + ('*slf;' if grec.sig.receiver in ('&', '&mut') else 'slf;'))
             body += hint_lines(proofs, name, 'before')
             body.append(f'let ret = {call};' if gret else f'{call};')
@@ -1556,7 +1643,7 @@ def generate(gold, verified, proofs, invariant, excluded):
         aargs = ', '.join((['slf'] if vrec.sig.receiver else []) + [n for n, _ in aparams])
         call = proofs['calls'].get(hname) or f'{gname}({aargs})'
         body = []
-        if vrec.sig.receiver and not maybe_unsized(vcx.self_ty, agen, awhere):
+        if vrec.sig.receiver and not maybe_unsized(vcx.self_ty, agen, awhere) and hname not in no_pre:
             body.append('let ghost pre = ' + ('*slf;' if vrec.sig.receiver in ('&', '&mut') else 'slf;'))
         body += hint_lines(proofs, hname, 'before')
         body.append(f'let ret = {call};' if aret else f'{call};')
@@ -1757,22 +1844,28 @@ def run(args):
     shutil.copytree(args.crate, crate, ignore=shutil.ignore_patterns('target', '.verus-solver-log', '.verus-log'))
     open(os.path.join(crate, 'src', 'lib.rs'), 'a').write('\n#[cfg(verus_keep_ghost)]\nmod gold_check;\n')
     verified.opened = open_fields(gold, verified, crate)
-    excluded = {}
+    excluded, no_pre = {}, set()
     for _ in range(12):  # drop obligations whose generated code does not compile, then retry
-        g, results = generate(gold, verified, proofs, args.invariant, excluded)
+        g, results = generate(gold, verified, proofs, args.invariant, excluded, no_pre)
         out = run_verus(args, crate, g)
         if re.search(r'verification results:: \d+ verified, \d+ errors', out):
             break
-        new = {}
+        new, unsized = {}, set()
         for b in error_blocks(out):
             locs = re.findall(r'(?:-->|:::) (\S+):(\d+):\d+', b)
             prim = next((int(l) for p, l in locs if p.endswith('gold_check.rs')), None)
             tag = g.where.get(prim) if prim else None
             if tag and tag[0] not in excluded:
+                # `let ghost pre = *slf;` needs a sized receiver type: without `pre`, the obligation
+                # can still be checked
+                if tag[0] not in no_pre and g.lines[prim - 1].strip().startswith('let ghost pre ='):
+                    unsized.add(tag[0])
+                    continue
                 new.setdefault(tag[0], ' '.join(b.split('\n')[0].split()))
-        if not new:
+        if not new and not unsized:
             break  # an error outside the obligations: reported as such
         excluded.update(new)
+        no_pre |= unsized
     open(os.path.join(tmp, 'verus_output.txt'), 'w').write(out)
     if args.keep:
         print(f'kept: {crate}/src/gold_check.rs')
@@ -1875,7 +1968,8 @@ def report(args, gold, verified, results, failures, compile_errors, notes, proof
         lines += ['', 'Calls adapted to the verified signature (`@call`, a modeling choice):', '']
         lines += [f'- `{k}`: `{v}`' for k, v in sorted(proofs['calls'].items())]
     if gold.warnings or verified.warnings:
-        lines += ['', 'Warnings while reading the specs:', ''] + [f'- {w}' for w in gold.warnings + verified.warnings]
+        lines += ['', 'Warnings while reading the specs:', ''] + [f'- gold spec: {w}' for w in gold.warnings] \
+            + [f'- verified crate: {w}' for w in verified.warnings]
     lines.append('')
     if compile_errors is not None:
         lines += ['**The gold definitions or the proofs do not compile or verify:**', '', '```'] + \
